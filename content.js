@@ -537,7 +537,7 @@
 
   function versionRow(r) {
     const emDash = r.seeders == null;
-    const isFix = r.kind === 'fix';
+    const isFix = r.kind === 'fix' || r.fallback;
     const seederClass = emDash ? 'stf-seed-low' : r.seeders >= 30 ? 'stf-seed-high' : r.seeders >= 5 ? 'stf-seed-mid' : 'stf-seed-low';
     // href экранируется (CR-01); magnet/detailUrl уже валидированы в background
     // (sanitizeMagnet/sanitizeDetailUrl), здесь — двойная защита через escapeAttr.

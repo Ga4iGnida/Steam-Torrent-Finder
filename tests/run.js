@@ -586,6 +586,18 @@ test('Timeout covers body after response headers', async () => {
   await assert.rejects(BG.fetchWithTimeout('https://example.org/', 10), e => e.status === 'timeout');
 });
 
+test('1337x falls back to general search after an empty category', async () => {
+  resetRoutes();
+  route(/category-search/, () => ({ text: 'No results found' }));
+  route(/1337x/, () => ({
+    text: '<tr><td class="coll-1"><a href="/torrent/1/">Deep Rock Galactic</a></td></tr>'
+  }));
+  const result = await BG.TRACKER_PARSERS.x1337('Deep Rock Galactic');
+  assert.equal(result.status, 'ok');
+  assert.equal(result.results.length, 1);
+  assert.match(fetchLog[1].url, /\/search\//);
+});
+
 test('1337x unknown markup survives all three attempts', async () => {
   resetRoutes();
   route(/1337x/, () => ({ text: '<html>maintenance</html>' }));

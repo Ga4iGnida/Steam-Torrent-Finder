@@ -498,7 +498,7 @@ const TRACKER_PARSERS = {
     // Сначала ищем в категории Games; при пустом — общий поиск.
     // Зеркала: 1337x.la основной, 1337x.to резервный
     const hosts = ['1337x.la', '1337x.to'];
-    let html = null, lastErr = null, hostUsed = hosts[0];
+    let html, lastErr, hostUsed, emptySeen = false;
     for (const host of hosts) {
       const urls = [
         `https://${host}/category-search/${encodeURIComponent(query)}/Games/1/`,
@@ -507,17 +507,33 @@ const TRACKER_PARSERS = {
       for (const u of urls) {
         try {
           progress?.();
-          html = await fetchWithTimeout(u, 12000, { signal });
-          const status = pageStatus(html);
-          if (status) { html = null; throw failure(status); }
-          if (noMatches(html) && !html.includes('/torrent/')) return emptyResult();
-          if (html && html.includes('coll-1')) { hostUsed = host; break; }
-        } catch (e) { signal?.throwIfAborted(); lastErr = e; }
+          const page = await fetchWithTimeout(u, 12000, { signal });
+          const status = pageStatus(page);
+          if (status) throw failure(status);
+          if (!page.includes('/torrent/') && (noMatches(page) || /no torrents/i.test(page))) {
+            // An empty Games category can still have matches in general search.
+            if (u === urls[1]) emptySeen = true;
+            continue;
+          }
+          if (!page.includes('coll-1') || !page.includes('/torrent/')) {
+            lastErr = failure('unknown');
+            continue;
+          }
+          html = page;
+          hostUsed = host;
+          break;
+        } catch (e) {
+          signal?.throwIfAborted();
+          lastErr = e;
+        }
       }
-      if (html && html.includes('coll-1')) break;
+      if (html) break;
     }
-    if (html === null) throw lastErr || failure('error');
-    if (!html.includes('coll-1')) return unknownResult();
+    if (!html) {
+      if (emptySeen) return emptyResult();
+      if (lastErr?.status === 'unknown') return unknownResult();
+      throw lastErr || failure('error');
+    }
     const rows = html.split(/<tr[^>]*>/).slice(1);
     const results = [];
 
@@ -549,7 +565,7 @@ const TRACKER_PARSERS = {
       });
     }
     // Магнит + точная дата аплоада со страницы торрента (top 5, параллельно)
-    if (!results.length && !/no torrents/i.test(html)) return unknownResult();
+    if (!results.length) return unknownResult();
     const ranked = filterRelevant(results, query, 70).slice(0, 20);
     if (!ranked.length) return emptyResult();   // разметка есть, релевантности нет — честное пусто
     await Promise.all(ranked.slice(0, 5).map(r => x1337Enrich(r, signal)));
@@ -563,10 +579,10 @@ const TRACKER_PARSERS = {
     try {
       const html = await fetchWithTimeout(url, 10000, { signal, credentials: 'include' });
       // CF-челлендж «Just a moment...» для незнакомых/гостевых запросов
-      if (/just a moment/i.test(html)) throw new Error('Cloudflare-проверка');
-      // Гость: поиск缩影 «Вход» — без аккаунта раздел недоступен
+      if (/just a moment/i.test(html)) throw failure('blocked');
+      // Гость: форма «Вход» — без аккаунта раздел недоступен
       if (html.includes('tlogin') || /ограничен|войдите|log-in|Активные задачи/i.test(html) && !html.includes('torTopic')) {
-        throw new Error('нужен вход на rutracker.org в браузере');
+        throw failure('auth_required');
       }
       if (!html.includes('torTopic')) {
         if (noMatches(html)) return emptyResult();
@@ -613,7 +629,8 @@ const TRACKER_PARSERS = {
         seeders: null,
         leechers: null,
         sizeBytes: 0,
-        sizeRaw: lang === 'en' ? 'Open in new tab' : 'в новой вкладке',
+        sizeRaw: STF_COMMON.issueText(e.status, lang),
+        fallback: true,
         dateRaw: '—',
         magnet: null,
         detailUrl: sanitizeDetailUrl(url)
