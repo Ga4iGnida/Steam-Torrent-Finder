@@ -12,34 +12,50 @@ const DEFAULT_GROUPS = STF_COMMON.DEFAULT_GROUPS;
 
 // ==== УТИЛИТЫ ====
 
-// Cookies уходят только хостам из белого списка (CR-02):
-// rutracker/freetp/online-fix реально гейтятся логином, остальным — omit.
-function fetchWithTimeout(url, timeoutMs = 10000, opts = {}) {
+function failure(status) {
+  return Object.assign(new Error(status), { status });
+}
+
+// Keep cancellation and the deadline active until the response body is read.
+async function fetchWithTimeout(url, timeoutMs = 10000, { signal, credentials, read = 'text' } = {}) {
+  signal?.throwIfAborted();
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  const creds = opts.credentials || (STF_COMMON.needsCredentials(url) ? 'include' : 'omit');
-  // D-1: opts.signal больше не перезаписывает внутренний таймаут-signal.
-  // Внешний сигнал мостится во внутренний controller: abort снаружи
-  // прерывает fetch, но внутренний timeout при этом продолжает работать.
-  const { signal: outerSignal, ...rest } = opts;
-  let onOuterAbort = null;
-  if (outerSignal) {
-    if (outerSignal.aborted) {
-      ctrl.abort(outerSignal.reason);
-    } else {
-      onOuterAbort = () => ctrl.abort(outerSignal.reason);
-      outerSignal.addEventListener('abort', onOuterAbort, { once: true });
-    }
-  }
-  return fetch(url, { ...rest, credentials: creds, signal: ctrl.signal })
-    .then(res => {
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res;
-    })
-    .finally(() => {
-      clearTimeout(timer);
-      if (outerSignal && onOuterAbort) outerSignal.removeEventListener('abort', onOuterAbort);
+  const cancel = () => ctrl.abort(signal.reason);
+  signal?.addEventListener('abort', cancel, { once: true });
+  const timer = setTimeout(() => ctrl.abort(failure('timeout')), timeoutMs);
+  try {
+    const include = credentials === 'include' && STF_COMMON.needsCredentials(url)
+      && new URL(url).protocol === 'https:';
+    const res = await fetch(url, {
+      credentials: include ? 'include' : 'omit',
+      redirect: include ? 'error' : 'follow',
+      signal: ctrl.signal
     });
+    if (!res.ok) {
+      ctrl.abort(failure(res.status === 401 ? 'auth_required' :
+        [403, 429, 451].includes(res.status) ? 'blocked' : 'error'));
+      throw ctrl.signal.reason;
+    }
+    const body = await (read === 'win1251' ? decodeWin1251(res) : res[read]());
+    ctrl.signal.throwIfAborted();
+    return body;
+  } catch (e) {
+    ctrl.signal.throwIfAborted();
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+  }
+}
+
+function pageStatus(html) {
+  if (/cf-chl-|\/cdn-cgi\/challenge-platform|<title[^>]*>\s*(?:just a moment|access denied)/i.test(html)) return 'blocked';
+  if (/<form[^>]*(?:id|name)=["'](?:login|tlogin)["']/i.test(html) && /type=["']password["']/i.test(html)) return 'auth_required';
+  return null;
+}
+
+function noMatches(html) {
+  return /(?:по вашему запросу[^<]{0,80}не найдено|ничего не найдено|nothing found|no (?:torrents|results)(?: were)? found)/i.test(html);
 }
 
 // Валидация магнита (CR-01/SC-01): btih-хэш 40/64 hex или 32 base32,
@@ -258,11 +274,11 @@ function rankPiratebay(results, query) {
 // Парсер возвращает { status: 'ok'|'empty'|'unknown', results }.
 //   'ok'      — есть результаты;
 //   'empty'   — сайт ЧЕСТНО ответил «ничего не найдено» (маркер разметки есть):
-//               повторять бессмысленно, runTracker возвращает [] сразу;
+//               повторять не нужно;
 //   'unknown' — разметка не распознана / сеть / челлендж: имеет смысл ретрай.
-// Обёртка ok() сохраняет старое поведение «просто массив».
 
 function ok(results)      { return { status: 'ok', results: results || [] }; }
+function rankedResult(results) { return results.length ? ok(results) : emptyResult(); }
 function emptyResult()    { return { status: 'empty', results: [] }; }
 function unknownResult()  { return { status: 'unknown', results: [] }; }
 
@@ -271,18 +287,18 @@ function unknownResult()  { return { status: 'unknown', results: [] }; }
 const TRACKER_PARSERS = {
 
   // ---- PirateBay: живой классический HTML (party → org), затем apibay JSON ----
-  async piratebay(query) {
+  async piratebay(query, signal) {
     try {
-      const htmlRes = await this.piratebayHtml(query);
+      const htmlRes = await this.piratebayHtml(query, signal);
       if (htmlRes.status === 'ok') return htmlRes;
     } catch (e) {
-      console.warn('[SteamTorrentFinder] TPB HTML:', e.message);
+      signal?.throwIfAborted();
     }
 
     const url = `https://apibay.org/q.php?q=${encodeURIComponent(query)}`;
-    const res = await fetchWithTimeout(url, 10000);
-    const data = await res.json();
-    if (!Array.isArray(data) || data.length === 0) return emptyResult();
+    const data = await fetchWithTimeout(url, 10000, { signal, read: 'json' });
+    if (!Array.isArray(data)) return unknownResult();
+    if (data.length === 0) return emptyResult();
     // apibay при пустом результате отдаёт [{id:"0",name:"No results..."}]
     if (data.length === 1 && data[0].id === '0') return emptyResult();
 
@@ -313,13 +329,14 @@ const TRACKER_PARSERS = {
       })
       .filter(r => r.title);
 
-    return ok(rankPiratebay(scraped, query));
+    if (!scraped.length) return unknownResult();
+    return rankedResult(rankPiratebay(scraped, query));
   },
 
   // Классическая HTML-раздача PirateBay: магнит прямо в списке, свежие версии,
   // которые не всегда попадают в apibay. Разметка: таблица #searchResult,
   // строка <tr> содержит <a href="magnet:?xt=urn:btih:...">
-  async piratebayHtml(query) {
+  async piratebayHtml(query, signal) {
     // Живые зеркала из registry piratebayproxy.info. Последнее успешное
     // пробуем первым (PF-01: кэш зеркала), остальные — как раньше.
     const mirrors = [
@@ -335,42 +352,28 @@ const TRACKER_PARSERS = {
     }
 
     const searchPath = `/search/${encodeURIComponent(query)}/0/99/0`;
-    const grabMirror = async (h) => {
-      const ctrl = new AbortController();
-      mirrorControllers.push(ctrl);
-      try {
-        const res = await fetchWithTimeout(`${h}${searchPath}`, 7000, { signal: ctrl.signal });
-        const html = await res.text();
-        if (!html.includes('searchResult')) {
-          throw new Error(`${h}: разметка не распознана`);            // unknown → ретрай осмыслен
-        }
+    signal?.throwIfAborted();
+    const race = new AbortController();
+    const cancel = () => race.abort(signal.reason);
+    signal?.addEventListener('abort', cancel, { once: true });
+    let hit, emptySeen = false;
+    try {
+      hit = await Promise.any(mirrors.map(async h => {
+        const html = await fetchWithTimeout(h + searchPath, 7000, { signal: race.signal });
+        if (!html.includes('searchResult')) throw failure('unknown');
         if (!html.includes('magnet:?')) {
-          return emptyResult();                                       // честное «пусто» (MJ-01)
+          emptySeen = true;
+          throw failure('empty');
         }
         return { h, html };
-      } finally {
-        const i = mirrorControllers.indexOf(ctrl);
-        if (i >= 0) mirrorControllers.splice(i, 1);
-      }
-    };
-
-    let hit = null;
-    let emptySeen = null;
-    try {
-      // Promise.any: побеждает первый осмысленный ответ. Если какой-то
-      // трекер честно сказал «пусто», запоминаем — это лучше «все зеркала
-      // упали», но приоритет ниже найденных магнитов.
-      const attempts = mirrors.map(async h => {
-        const r = await grabMirror(h);
-        if (r && r.status === 'empty') { emptySeen = r; throw new Error('empty'); }
-        return r;
-      });
-      hit = await Promise.any(attempts);
-      abortLoserMirrors();
-    } catch (e) {
-      abortLoserMirrors();
-      if (emptySeen) return emptySeen;          // разметка есть, магнитов нет — пусто
+      }));
+    } catch {
+      signal?.throwIfAborted();
+      if (emptySeen) return emptyResult();
       throw new Error('все зеркала недоступны');
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+      race.abort();
     }
     const host = hit.h;
     const html = hit.html;
@@ -410,14 +413,15 @@ const TRACKER_PARSERS = {
         detailUrl: sanitizeDetailUrl(`${host}/torrent/${torM[1]}`)
       });
     }
-    return ok(rankPiratebay(results, query));
+    return results.length ? rankedResult(rankPiratebay(results, query)) : unknownResult();
   },
 
   // ---- FreeTP.org (DLE, windows-1251): игра с патчем для игры по сети ----
-  async freetp(query) {
+  async freetp(query, signal) {
     const url = `https://freetp.org/index.php?do=search&subaction=search&story=${encodeURIComponent(query)}`;
-    const res = await fetchWithTimeout(url, 15000);
-    const html = await decodeWin1251(res);
+    const html = await fetchWithTimeout(url, 15000, { signal, credentials: 'include', read: 'win1251' });
+    const status = pageStatus(html);
+    if (status) throw failure(status);
     // Маркер пустой выдачи DLE: строка «по вашему запросу ничего не найдено»
     if (/по вашему запросу.*не найдено|nothing found/i.test(html) && !html.includes('<div class="heading">')) {
       return emptyResult();
@@ -442,17 +446,19 @@ const TRACKER_PARSERS = {
         detailUrl: sanitizeDetailUrl(m[1])
       });
     }
+    if (!results.length) return unknownResult();
     const ranked = filterRelevant(results, query, 80).slice(0, 10);
     // Версию / дату изменения / размер дообогащаем со страниц релиза (топ-5, не грузим всё)
-    await Promise.all(ranked.slice(0, 5).map(freetpEnrich));
-    return ok(ranked);
+    await Promise.all(ranked.slice(0, 5).map(r => freetpEnrich(r, signal)));
+    return rankedResult(ranked);
   },
 
   // ---- Online-fix.me (DLE, windows-1251): релизы с онлайн-фиксом ----
-  async onlinefix(query) {
+  async onlinefix(query, signal) {
     const url = `https://online-fix.me/index.php?do=search&subaction=search&story=${encodeURIComponent(query)}`;
-    const res = await fetchWithTimeout(url, 15000);
-    const html = await decodeWin1251(res);
+    const html = await fetchWithTimeout(url, 15000, { signal, credentials: 'include', read: 'win1251' });
+    const status = pageStatus(html);
+    if (status) throw failure(status);
     if (/по вашему запросу.*не найдено|nothing found/i.test(html) && !html.includes('<div class="article clr">')) {
       return emptyResult();
     }
@@ -483,11 +489,12 @@ const TRACKER_PARSERS = {
         detailUrl: sanitizeDetailUrl(bigM ? bigM[1] : undefined)
       });
     }
-    return ok(filterRelevant(results, query, 80).slice(0, 10));
+    if (!results.length) return unknownResult();
+    return rankedResult(filterRelevant(results, query, 80).slice(0, 10));
   },
 
   // ---- 1337x (HTML-скрейпинг по строкам таблицы) ----
-  async x1337(query) {
+  async x1337(query, signal, progress) {
     // Сначала ищем в категории Games; при пустом — общий поиск.
     // Зеркала: 1337x.la основной, 1337x.to резервный
     const hosts = ['1337x.la', '1337x.to'];
@@ -499,14 +506,18 @@ const TRACKER_PARSERS = {
       ];
       for (const u of urls) {
         try {
-          const res = await fetchWithTimeout(u, 12000);
-          html = await res.text();
+          progress?.();
+          html = await fetchWithTimeout(u, 12000, { signal });
+          const status = pageStatus(html);
+          if (status) { html = null; throw failure(status); }
+          if (noMatches(html) && !html.includes('/torrent/')) return emptyResult();
           if (html && html.includes('coll-1')) { hostUsed = host; break; }
-        } catch (e) { lastErr = e; }
+        } catch (e) { signal?.throwIfAborted(); lastErr = e; }
       }
       if (html && html.includes('coll-1')) break;
     }
-    if (html === null) throw lastErr || new Error('нет ответа');
+    if (html === null) throw lastErr || failure('error');
+    if (!html.includes('coll-1')) return unknownResult();
     const rows = html.split(/<tr[^>]*>/).slice(1);
     const results = [];
 
@@ -538,26 +549,29 @@ const TRACKER_PARSERS = {
       });
     }
     // Магнит + точная дата аплоада со страницы торрента (top 5, параллельно)
+    if (!results.length && !/no torrents/i.test(html)) return unknownResult();
     const ranked = filterRelevant(results, query, 70).slice(0, 20);
     if (!ranked.length) return emptyResult();   // разметка есть, релевантности нет — честное пусто
-    await Promise.all(ranked.slice(0, 5).map(x1337Enrich));
+    await Promise.all(ranked.slice(0, 5).map(r => x1337Enrich(r, signal)));
     return ok(ranked);
   },
 
   // ---- Rutracker (HTML-скрейпинг; работает только если юзер залогинен в браузере —
   // fetch с credentials берёт его cookies, иначе сайт либо CF-проверка, либо страница входа) ----
-  async rutracker(query) {
+  async rutracker(query, signal) {
     const url = `https://rutracker.org/forum/tracker.php?nm=${encodeURIComponent(query)}`;
     try {
-      const res = await fetchWithTimeout(url, 10000, { credentials: 'include' });
-      const html = await res.text();
+      const html = await fetchWithTimeout(url, 10000, { signal, credentials: 'include' });
       // CF-челлендж «Just a moment...» для незнакомых/гостевых запросов
       if (/just a moment/i.test(html)) throw new Error('Cloudflare-проверка');
       // Гость: поиск缩影 «Вход» — без аккаунта раздел недоступен
       if (html.includes('tlogin') || /ограничен|войдите|log-in|Активные задачи/i.test(html) && !html.includes('torTopic')) {
         throw new Error('нужен вход на rutracker.org в браузере');
       }
-      if (!html.includes('torTopic')) return emptyResult();
+      if (!html.includes('torTopic')) {
+        if (noMatches(html)) return emptyResult();
+        throw failure(pageStatus(html) || 'unknown');
+      }
 
       const results = [];
       const topicRe = /<a[^>]*class="torTopic[^"]*"[^>]*href="(?:https?:\/\/[^"]*)?\/forum\/viewtopic\.php\?t=?(\d+)"[^>]*>([\s\S]*?)<\/a>/gi;
@@ -578,6 +592,7 @@ const TRACKER_PARSERS = {
           detailUrl: sanitizeDetailUrl(`https://rutracker.org/forum/viewtopic.php?t=${m[1]}`)
         });
       }
+      if (!results.length) throw failure('unknown');
       const ranked = filterRelevant(results, query, 55).slice(0, 15);
       if (!ranked.length) return emptyResult();
       return ok(ranked);
@@ -588,6 +603,7 @@ const TRACKER_PARSERS = {
       // со ссылкой на страницу поиска: юзер кликает и ищет уже на сайте.
       // Раньше это был kind:'fix' и псевдо-результат рендерился fix-карточкой
       // (MN-06): теперь обычная строка, рендерится как versionRow «Открыть».
+      signal?.throwIfAborted();
       const lang = (await chrome.storage.sync.get({ language: 'ru' })).language;
       return ok([{
         tracker: 'rutracker',
@@ -597,7 +613,7 @@ const TRACKER_PARSERS = {
         seeders: null,
         leechers: null,
         sizeBytes: 0,
-        sizeRaw: 'в новой вкладке',
+        sizeRaw: lang === 'en' ? 'Open in new tab' : 'в новой вкладке',
         dateRaw: '—',
         magnet: null,
         detailUrl: sanitizeDetailUrl(url)
@@ -628,17 +644,16 @@ function fmt1337Date(s) {
 // Общая загрузка страницы релиза (с опциональной windows-1251) и
 // декларативные экстракторы вместо трёх почти одинаковых функций.
 
-async function fetchPage(url, { enc1251 = false, timeoutMs = 12000 } = {}) {
-  const res = await fetchWithTimeout(url, timeoutMs);
-  return enc1251 ? decodeWin1251(res) : res.text();
+function fetchPage(url, { enc1251 = false, signal, credentials = 'omit' } = {}) {
+  return fetchWithTimeout(url, 12000, { signal, credentials, read: enc1251 ? 'win1251' : 'text' });
 }
 
 // Дообогащение релиза 1337x со страницы торрента:
 // полный магнит (кнопка загрузки вместо «Открыть»), дата аплоада
-async function x1337Enrich(r) {
+async function x1337Enrich(r, signal) {
   if (!r.detailUrl || r.magnet) return;
   try {
-    const html = await fetchPage(r.detailUrl);
+    const html = await fetchPage(r.detailUrl, { signal });
     const magM = /href="(magnet:\?xt=urn:btih:[^"]+)"/.exec(html);
     if (magM) {
       r.magnet = sanitizeMagnet(decodeEntities(magM[1])) || undefined;
@@ -656,9 +671,9 @@ async function x1337Enrich(r) {
 
 // Дообогащение релиза FreeTP со страницы релиза:
 // версия из имени торрент-файла, дата «Изменена», размер
-async function freetpEnrich(r) {
+async function freetpEnrich(r, signal) {
   try {
-    const html = await fetchPage(r.detailUrl, { enc1251: true });
+    const html = await fetchPage(r.detailUrl, { signal, credentials: 'include', enc1251: true });
 
     // «Изменена: 5-09-2026, 08:10» -> 05.09.2026 08:10
     const updM = /<b>Изменена:<\/b>\s*(\d{1,2})-(\d{1,2})-(\d{4})[\s,]*(\d{2}:\d{2})?/.exec(html);
@@ -691,17 +706,18 @@ async function freetpEnrich(r) {
 // релевантностью. grabMagnet — вторым заходом дёргаем страницы релизов
 // и выдираем магнит, если он там есть.
 function customParser(conf) {
-  return async (query) => {
-    const su = String(conf.searchUrl || '');
-    if (!su.includes('{q}')) throw new Error('шаблон поиска без {q}');
-    const url = su.replace('{q}', encodeURIComponent(query));
-    const res = await fetchWithTimeout(url, 15000);
-    const html = conf.enc1251 ? await decodeWin1251(res) : await res.text();
-    if (!html) throw new Error('пустой ответ');
-
-    let origin = '';
-    try { origin = new URL(url).origin; } catch (e) { /* origin не решает */ }
-
+  return async (query, signal) => {
+    const pattern = STF_COMMON.trackerPattern(conf.searchUrl);
+    if (!pattern) throw failure('invalid');
+    const url = conf.searchUrl.replace('{q}', encodeURIComponent(query));
+    const origin = new URL(url).origin;
+    if (origin !== new URL(conf.searchUrl).origin) throw failure('invalid');
+    if (!await chrome.permissions.contains({ origins: [pattern] })) throw failure('permission');
+    const html = await fetchWithTimeout(url, 15000, {
+      signal, credentials: 'omit', read: conf.enc1251 ? 'win1251' : 'text'
+    });
+    const status = pageStatus(html);
+    if (status) throw failure(status);
     const results = [];
     const seen = new Set();
     // MJ-05: относительные ссылки тоже валидны — резолвим от базового URL,
@@ -721,7 +737,7 @@ function customParser(conf) {
       try {
         const u = new URL(rawHref, url);
         if (u.protocol !== 'http:' && u.protocol !== 'https:') resolved = null;
-        else if (origin && u.origin !== origin) resolved = null;
+        else if (u.username || u.password || u.origin !== origin) resolved = null;
         else resolved = u;
       } catch (e) { resolved = null; }
 
@@ -759,15 +775,13 @@ function customParser(conf) {
     }
 
     const ranked = filterRelevant(results, query, 65).slice(0, 10);
-    if (!ranked.length) {
-      // html был, но распознаваемых ссылок нет: страница-заглушка → unknown (ретрай осмыслен)
-      return unknownResult();
-    }
+    if (!ranked.length) return results.length || noMatches(html) ? emptyResult() : unknownResult();
 
     if (conf.grabMagnet) {
       await Promise.all(ranked.slice(0, 5).map(async r => {
         try {
-          const dhtml = await fetchPage(r.detailUrl, { enc1251: !!conf.enc1251 });
+          if (!r.detailUrl || r.magnet) return;
+          const dhtml = await fetchPage(r.detailUrl, { signal, credentials: 'omit', enc1251: !!conf.enc1251 });
           const mag = /href="(magnet:\?xt=urn:btih:[^"]+)"/i.exec(dhtml);
           if (mag) {
             const sm = sanitizeMagnet(decodeEntities(mag[1]));
@@ -785,115 +799,100 @@ function customParser(conf) {
 
 // ==== Кэш зеркал TPB (PF-01) ====
 let lastGoodTpbMirror = null;
-const mirrorControllers = [];   // AbortController всех в полёте зеркал
 
-// Победитель определён — остальным ~1 с на доиграть и обрываем (PF-01)
-function abortLoserMirrors() {
-  setTimeout(() => {
-    while (mirrorControllers.length) {
-      try { mirrorControllers.pop().abort(); } catch (e) { /* уже прерван */ }
+function retryDelay(signal) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', cancel);
+      resolve();
+    }, 2500);
+    signal.addEventListener('abort', cancel, { once: true });
+  });
+}
+
+async function runTracker(key, conf, query, signal, progress) {
+  const parse = conf.custom ? customParser(conf) : TRACKER_PARSERS[key].bind(TRACKER_PARSERS);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    signal.throwIfAborted();
+    progress(attempt);
+    let status;
+    try {
+      const parsed = await parse(query, signal, () => progress(0));
+      signal.throwIfAborted();
+      if (parsed.status === 'empty' || (parsed.status === 'ok' && parsed.results.length)) {
+        return { ...parsed, attempt, error: null };
+      }
+      status = 'unknown';
+    } catch (e) {
+      signal.throwIfAborted();
+      status = e.status || 'error';
     }
-    mirrorControllers.length = 0;
-  }, 1000);
+    if (attempt === 3 || !['unknown', 'error', 'timeout'].includes(status)) {
+      return { status, attempt, error: status, results: [] };
+    }
+    await retryDelay(signal);
+  }
 }
 
 chrome.runtime.onConnect.addListener(port => {
   if (port.name !== 'searchPort') return;
-
+  let active;
+  port.onDisconnect.addListener(() => active?.abort());
   port.onMessage.addListener(async msg => {
-    if (!msg || msg.type !== 'search' || !msg.gameName) return;
-
-    const gname = String(msg.gameName).trim();
-    const settings = await chrome.storage.sync.get(DEFAULT_SETTINGS);
-    const trackerConfig = settings.trackers || DEFAULT_SETTINGS.trackers;
-
-    // Встроенные парсеры + кастомные трекеры (conf.custom, поиск по шаблону)
-    const enabled = Object.entries(trackerConfig)
-      .filter(([key, conf]) => conf.enabled && (conf.custom || TRACKER_PARSERS[key]))
-      .map(([key, conf]) => [key, conf]);
-
-    // Отправка на закрытый клиентом порт не должна ронять остальные трекеры;
-    // ошибка логируется (MN-04), а не глотается молча.
-    const safePost = (m) => {
-      try { port.postMessage(m); } catch (e) {
-        console.warn('[SteamTorrentFinder] safePost:', e && e.message);
-      }
+    if (msg?.type !== 'search' || !msg.gameName) return;
+    active?.abort();
+    const controller = new AbortController();
+    active = controller;
+    const { signal } = controller;
+    const post = message => {
+      if (signal.aborted) return;
+      try { port.postMessage(message); } catch { controller.abort(); }
     };
-
-    port.postMessage({ type: 'started', total: enabled.length });
-
-    // Запускаем параллельно; каждый результат шлём сразу.
-    // Fix-сайты капризны: первый заход часто упирается в челлендж и отдаёт
-    // пустую страницу (или вообще сеть рвёт). Пробуем до 3 раз с паузой.
-    // Контракт MJ-01: 'empty' → отдаём [] сразу (повторы бессмысленны),
-    // 'unknown'/исключение → ретрай. onAttempt — для UX-03 (номер попытки в UI).
-    const runTracker = async (key, conf, onAttempt) => {
-      const parse = () => conf.custom ? customParser(conf)(gname) : TRACKER_PARSERS[key](gname);
-      let lastErr;
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        if (onAttempt) onAttempt(attempt);
-        try {
-          const parsed = await parse();
-          if (!parsed || parsed.status === 'ok') {
-            const results = parsed ? parsed.results : [];
-            if (results && results.length) return results;
-            continue;   // 'ok' c пустым массивом — трактуем как unknown
-          }
-          if (parsed.status === 'empty') return [];      // честное пусто — сразу
-          // 'unknown' → ретрай
-        } catch (e) {
-          lastErr = e;
-        }
-        if (attempt < 3) await new Promise(res => setTimeout(res, 2500));
-      }
-      if (lastErr) throw lastErr;   // три сетевых фейла — покажем «не отвечает»
-      return [];                    // три честных пустых / нераспознанных — «0 найдено»
-    };
-
-    const attemptCounters = {};
     try {
-      await Promise.all(enabled.map(async ([key, conf]) => {
-        attemptCounters[key] = 0;
-        try {
-          const results = await runTracker(key, conf, (n) => { attemptCounters[key] = n; });
-          safePost({ type: 'trackerResult', tracker: key, results, error: null, attempt: attemptCounters[key] });
-        } catch (e) {
-          console.warn(`[SteamTorrentFinder] ${key}:`, e.message);
-          safePost({ type: 'trackerResult', tracker: key, results: [], error: e.message, attempt: attemptCounters[key] });
-        }
+      const settings = await chrome.storage.sync.get(DEFAULT_SETTINGS);
+      if (signal.aborted) return;
+      const enabled = Object.entries(settings.trackers || DEFAULT_SETTINGS.trackers)
+        .filter(([key, conf]) => conf?.enabled && (conf.custom || Object.hasOwn(STF_COMMON.BUILTIN_META, key)));
+      post({ type: 'started', total: enabled.length });
+      await Promise.all(enabled.map(async ([tracker, conf]) => {
+        const result = await runTracker(tracker, conf, String(msg.gameName).trim(), signal, attempt => {
+          if (attempt !== 1) post({ type: 'progress', tracker });
+        });
+        post({ type: 'trackerResult', tracker, ...result });
       }));
+      post({ type: 'done' });
+    } catch {
+      if (!signal.aborted) port.disconnect();
     } finally {
-      // 'done' обязан уйти даже при сбое — иначе клиент зависнет навсегда
-      safePost({ type: 'done' });
+      controller.abort();
+      if (active === controller) active = null;
     }
   });
 });
 
-// ==== UX-04: проверка кастомного трекера из попапа ====
-// Попап не держит порт — отвечает через runtime message. Одна пробная
-// загрузка по шаблону, без ретраев, cookies не нужны.
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (!msg || msg.type !== 'testCustom') return;   // не наш — не respond, не блокируем канал
+  if (msg?.type !== 'testCustom') return;
+  const reply = { type: 'testCustomResult', id: msg.id };
+  const query = String(msg.query || '').trim() || 'test';
   (async () => {
+    let result;
     try {
-      const conf = msg.conf || {};
-      const parsed = await customParser({ ...conf, grabMagnet: false })('test');
-      sendResponse({
-        type: 'testCustomResult', id: msg.id,
-        ok: parsed.status === 'ok', count: parsed.results.length,
-        titles: parsed.results.slice(0, 3).map(r => r.title)
-      });
+      const parsed = await customParser({ ...msg.conf, grabMagnet: false })(query);
+      result = { status: parsed.status, count: parsed.results.length,
+        titles: parsed.results.slice(0, 3).map(r => r.title) };
     } catch (e) {
-      sendResponse({ type: 'testCustomResult', id: msg.id, ok: false, count: 0, titles: [], error: e && e.message });
+      result = { status: e.status || 'error' };
     }
+    try {
+      const { trackers } = await chrome.storage.sync.get({ trackers: {} });
+      await STF_COMMON.releaseUnusedAccess(msg.conf?.searchUrl, trackers);
+    } catch { /* Do not revoke access when saved settings cannot be read. */ }
+    sendResponse({ ...reply, ...result });
   })();
-  return true;   // канал остаётся открыт для async sendResponse
-});
-
-// При установке — настройки по умолчанию
-chrome.runtime.onInstalled.addListener(async () => {
-  const existing = await chrome.storage.sync.get(DEFAULT_SETTINGS);
-  if (!existing.trackers) {
-    await chrome.storage.sync.set(DEFAULT_SETTINGS);
-  }
+  return true;
 });

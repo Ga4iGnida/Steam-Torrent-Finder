@@ -4,11 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       bump:
-        description: Version bump
+        description: Use the prepared manifest version (current) or bump it
         required: true
         default: patch
         type: choice
         options:
+          - current
           - patch
           - minor
           - major
@@ -18,6 +19,7 @@ permissions:
 
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
     steps:
@@ -26,7 +28,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Bump version
+      - name: Resolve release version
         id: version
         env:
           BUMP: ${{ inputs.bump }}
@@ -44,6 +46,7 @@ jobs:
           IFS=. read -r major minor patch <<< "$current"
 
           case "$BUMP" in
+            current) ;;
             major) major=$((major + 1)); minor=0; patch=0 ;;
             minor) minor=$((minor + 1)); patch=0 ;;
             patch) patch=$((patch + 1)) ;;
@@ -72,6 +75,7 @@ jobs:
         run: node tests/run.js
 
       - name: Commit version bump
+        if: inputs.bump != 'current'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -90,7 +94,7 @@ jobs:
           package_dir="dist/steam-torrent-finder-v$VERSION"
           mkdir -p "$package_dir/icons"
 
-          cp manifest.json background.js common.js content.js popup.html popup.js styles.css "$package_dir/"
+          cp LICENSE manifest.json background.js common.js content.js popup.html popup.js styles.css "$package_dir/"
           cp icons/icon16.png icons/icon48.png icons/icon128.png "$package_dir/icons/"
 
           (cd dist && zip -r -q "steam-torrent-finder-v$VERSION.zip" "steam-torrent-finder-v$VERSION")

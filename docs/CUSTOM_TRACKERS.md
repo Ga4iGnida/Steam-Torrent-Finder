@@ -15,7 +15,7 @@ https://example.com/search?q={q}
 1. Open the extension popup.
 2. Go to **Custom tracker**.
 3. Paste the search URL and make sure it contains `{q}`.
-4. Press **Test**.
+4. Enter a game title for the test (default `test`) and press **Test**. Approve access to the named host. An unused optional grant is released after testing, so Add may prompt again.
 5. Save the tracker if the test finds the expected links.
 
 The extension URL-encodes the game name automatically.
@@ -55,7 +55,13 @@ The parser:
 
 Custom trackers are requested **without cookies**, so a site that only works while logged in will not work here.
 
+## Site permissions in v1.1.0
+
+Use a fixed HTTP(S) host and put `{q}` in the path or query. Chrome grants access by scheme and host, across ports. Result links still have to match the original scheme, host and port. After updating or syncing, click **Allow access** for any saved tracker missing its grant. Denial leaves the saved settings intact. No requests are sent to that source until permission is granted.
+
 ## If Test finds nothing
+
+An empty result means no matching links were found. An unrecognized page means the extension could not identify usable links or an empty response. Sign-in, access and network errors are shown separately when detected.
 
 Open the search URL in a normal browser tab first.
 

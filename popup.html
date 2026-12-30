@@ -233,6 +233,9 @@
       word-break: break-word;
       display: none;
     }
+    .tracker-name { min-width: 0; overflow-wrap: anywhere; }
+    .grant { margin-left: auto; font-size: 11px; flex-shrink: 0; }
+    .test-hint.warn { display: block; color: #efbd6b; }
     .test-hint.good { display: block; color: #8ac9f8; }
     .test-hint.bad { display: block; color: #ff5f5f; }
 
@@ -362,11 +365,14 @@
         <label class="check-mini" for="customMagnet"><input type="checkbox" id="customMagnet" checked> склонить до магнита</label>
       </div>
       <div class="add-row">
+        <input type="text" id="testQuery" maxlength="160" autocomplete="off">
+      </div>
+      <div class="add-row">
         <select id="customFolder"></select>
         <button type="button" class="btn-accent" id="testCustomBtn">Проверить</button>
         <button type="button" class="btn-accent" id="addCustomBtn">+</button>
       </div>
-      <div class="test-hint" id="testCustomHint"></div>
+      <div class="test-hint" id="testCustomHint" role="status"></div>
       <div class="err-note" id="customErr"></div>
     </div>
   </div>

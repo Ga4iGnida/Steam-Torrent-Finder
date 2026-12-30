@@ -24,6 +24,7 @@ function mockFetch(url, opts = {}) {
     const hit = typeof route.match === 'string' ? route.match === url : route.match.test(url);
     if (hit) {
       const r = route.respond(url, opts);
+      if (r.then || typeof r.text === "function") return Promise.resolve(r);
       return Promise.resolve({
         ok: r.ok !== false,
         status: r.status || 200,
@@ -46,10 +47,13 @@ class MockTextDecoder {
 }
 
 const storageData = { language: 'ru' };
+let connect, receive;
 const chromeMock = {
+  permissions: { contains: async () => true, remove: async () => true },
   runtime: {
-    onConnect: { addListener: () => {} },
-    onMessage: { addListener: () => {} },
+    onConnect: { addListener: fn => { connect = fn; } },
+    getManifest: () => JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8')),
+    onMessage: { addListener: fn => { receive = fn; } },
     onInstalled: { addListener: () => {} }
   },
   storage: {
@@ -367,7 +371,7 @@ test('fetchWithTimeout: rutracker получает credentials: include', async 
   resetRoutes();
   let seenOpts = null;
   route(/rutracker\.org/, (url, opts) => { seenOpts = opts; return { text: 'torTopic' }; });
-  await BG.fetchWithTimeout('https://rutracker.org/forum/tracker.php?nm=x', 1000);
+  await BG.TRACKER_PARSERS.rutracker('x');
   assert.strictEqual(seenOpts.credentials, 'include');
 });
 
@@ -384,8 +388,8 @@ test('fetchWithTimeout: freetp и online-fix получают include', async ()
   const seen = [];
   route(/freetp\.org/, (u, o) => { seen.push(['freetp', o.credentials]); return { text: '<div class="heading"></div>' }; });
   route(/online-fix\.me/, (u, o) => { seen.push(['onlinefix', o.credentials]); return { text: '<div class="article clr"></div>' }; });
-  await BG.fetchWithTimeout('https://freetp.org/x', 1000);
-  await BG.fetchWithTimeout('https://online-fix.me/x', 1000);
+  await BG.TRACKER_PARSERS.freetp('x');
+  await BG.TRACKER_PARSERS.onlinefix('x');
   assert.deepStrictEqual(seen, [['freetp', 'include'], ['onlinefix', 'include']]);
 });
 
@@ -500,9 +504,185 @@ test('isAlienGame: не-fix ветка тоже не режет релиз с «
   assert.strictEqual(BG.isAlienGame(t, 'Deep Rock Galactic'), false);
 });
 
+// Exercise the real port listeners, including retries, storage and disconnect.
+function search(trackers, gameName = 'Deep Rock Galactic') {
+  storageData.trackers = trackers;
+  const messages = [];
+  let send, disconnect;
+  connect({
+    name: 'searchPort',
+    onMessage: { addListener(fn) { send = fn; } },
+    onDisconnect: { addListener(fn) { disconnect = fn; } },
+    postMessage(m) { messages.push(m); },
+    disconnect() { throw new Error('unexpected port disconnect'); }
+  });
+  const done = send({ type: 'search', gameName });
+  return { messages, done, disconnect, send };
+}
+
+const custom = { enabled: true, custom: true, searchUrl: 'https://example.org/search?q={q}' };
+const tick = () => new Promise(resolve => setImmediate(resolve));
+function pendingBody(signal) {
+  return { ok: true, text: () => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  }) };
+}
+
+test('Two PirateBay searches isolate losing mirrors, disconnect skips API fallback', async () => {
+  resetRoutes();
+  route(/Waiting/, (url, opts) => pendingBody(opts.signal));
+  route(/thepiratebay\.party/, () => ({ text: '<table id="searchResult"><tr>' + GAMES_HTML_ROWS + '</tr></table>' }));
+  route(/.*/, (url, opts) => pendingBody(opts.signal));
+  const waiting = search({ piratebay: { enabled: true } }, 'Waiting');
+  const winner = search({ piratebay: { enabled: true } });
+  await winner.done;
+  assert.equal(winner.messages[1].status, 'ok');
+  const pending = fetchLog.filter(r => r.url.includes('Waiting'));
+  assert.equal(pending.length, 5);
+  assert.ok(pending.every(r => !r.opts.signal.aborted));
+  assert.equal(fetchLog.filter(r => r.opts.signal.aborted).length, 4);
+  waiting.disconnect();
+  await waiting.done;
+  assert.ok(pending.every(r => r.opts.signal.aborted));
+  assert.equal(fetchLog.length, 10);
+  assert.equal(waiting.messages.length, 1);
+});
+
+test('Disconnect during settings load starts no requests', async () => {
+  resetRoutes();
+  const task = search({ custom });
+  task.disconnect();
+  await task.done;
+  assert.equal(fetchLog.length + task.messages.length, 0);
+});
+
+test('Disconnect cancels pending retry and suppresses done', async () => {
+  resetRoutes();
+  route(/example/, () => ({ text: '<html>maintenance</html>' }));
+  const task = search({ custom });
+  await tick();
+  task.disconnect();
+  await task.done;
+  assert.equal(fetchLog.length, 1);
+  assert.equal(task.messages.length, 1);
+});
+
+test('Disconnect stops detail page body consumption', async () => {
+  resetRoutes();
+  route(/search/, () => ({ text: '<a href="/detail">Deep Rock Galactic</a>' }));
+  route(/detail/, (_, opts) => pendingBody(opts.signal));
+  const task = search({ custom: { ...custom, grabMagnet: true } });
+  await tick();
+  task.disconnect();
+  await task.done;
+  assert.equal(fetchLog.length, 2);
+  assert.ok(fetchLog[1].opts.signal.aborted);
+  assert.equal(task.messages.length, 1);
+});
+
+test('Timeout covers body after response headers', async () => {
+  resetRoutes();
+  route(/example/, (_, opts) => pendingBody(opts.signal));
+  await assert.rejects(BG.fetchWithTimeout('https://example.org/', 10), e => e.status === 'timeout');
+});
+
+test('1337x unknown markup survives all three attempts', async () => {
+  resetRoutes();
+  route(/1337x/, () => ({ text: '<html>maintenance</html>' }));
+  const task = search({ x1337: { enabled: true } });
+  await task.done;
+  assert.equal(fetchLog.length, 12);
+  const result = task.messages.find(m => m.type === 'trackerResult');
+  assert.equal(result.error, 'unknown');
+  assert.equal(result.attempt, 3);
+  assert.equal(task.messages.at(-1).type, 'done');
+});
+
+test('1337x detects challenge and HTTP denial, tries other mirrors', async () => {
+  resetRoutes();
+  route(/1337x\.la/, () => ({ ok: false, status: 403 }));
+  route(/1337x\.to/, () => ({ text: '<title>Just a moment...</title>' }));
+  const task = search({ x1337: { enabled: true } });
+  await task.done;
+  assert.equal(fetchLog.length, 4);
+  assert.equal(task.messages.find(m => m.type === 'trackerResult').status, 'blocked');
+});
+
+test('Custom test distinguishes no matches, unknown, sign-in and blocked pages', async () => {
+  for (const [text, status] of [
+    ['<p>Nothing found</p>', 'empty'],
+    ['<a href="/detail">Another game</a>', 'empty'],
+    ['<html>maintenance</html>', 'unknown'],
+    ['<form id="login"><input type="password"></form>', 'auth_required'],
+    ['<title>Just a moment...</title>', 'blocked'],
+    ['<a href="/detail">Deep Rock Galactic</a>', 'ok']
+  ]) {
+    resetRoutes();
+    route(/example/, () => ({ text }));
+    const reply = await new Promise(resolve => receive({
+      type: 'testCustom', conf: { ...custom, grabMagnet: true }, query: 'Deep Rock Galactic'
+    }, {}, resolve));
+    assert.equal(reply.status, status);
+    assert.equal(fetchLog.length, 1);
+    assert.ok(fetchLog[0].url.endsWith('Deep%20Rock%20Galactic'));
+  }
+});
+
+test('No ambient credentials, including custom tests, searches and details on cookie hosts', async () => {
+  for (const host of ['rutracker.org', 'freetp.org', 'online-fix.me']) {
+    resetRoutes();
+    const conf = { ...custom, grabMagnet: true, searchUrl: 'https://' + host + '/search?q={q}' };
+    route(/.*/, () => ({ text: '<a href="/detail">Deep Rock Galactic</a>' }));
+    await BG.fetchWithTimeout('https://' + host);
+    await BG.customParser(conf)('Deep Rock Galactic');
+    await new Promise(resolve => receive({ type: 'testCustom', conf }, {}, resolve));
+    assert.equal(fetchLog.length, 4);
+    assert.ok(fetchLog.every(r => r.opts.credentials === 'omit'));
+  }
+});
+
+test('Default permissions are limited to built-ins, optional grants target one host', () => {
+  const manifest = chromeMock.runtime.getManifest();
+  assert.equal(manifest.host_permissions.length, 11);
+  assert.ok(manifest.host_permissions.every(p => /^https:\/\/[\w.-]+\/\*$/.test(p)));
+  assert.deepEqual(manifest.optional_host_permissions, ['https://*/*', 'http://*/*']);
+  const pattern = BG.STF_COMMON.trackerPattern;
+  assert.equal(pattern('https://Sub.Example.org:8443/path/{q}'), 'https://sub.example.org/*');
+  for (const url of ['file:///x/{q}', 'https://{q}.org/', 'https://*.org/{q}',
+    'https://example.org/#q={q}', 'https://user:pass@example.org/{q}', 'https://example.org/']) {
+    assert.equal(pattern(url), null);
+  }
+});
+
+test('Missing permission keeps synced configuration and skips network and retry', async () => {
+  resetRoutes();
+  const before = chromeMock.permissions.contains;
+  chromeMock.permissions.contains = async () => false;
+  try {
+    const task = search({ custom });
+    await task.done;
+    assert.equal(fetchLog.length, 0);
+    assert.equal(task.messages[1].status, 'permission');
+    assert.equal(storageData.trackers.custom.searchUrl, custom.searchUrl);
+  } finally { chromeMock.permissions.contains = before; }
+});
+
+test('Release only unused optional grants, never required or shared hosts', async () => {
+  const removed = [];
+  const before = chromeMock.permissions.remove;
+  chromeMock.permissions.remove = async p => removed.push(...p.origins);
+  try {
+    await BG.STF_COMMON.releaseUnusedAccess(custom.searchUrl, { custom: { ...custom, enabled: false } });
+    await BG.STF_COMMON.releaseUnusedAccess('https://freetp.org/{q}', {});
+    await BG.STF_COMMON.releaseUnusedAccess(custom.searchUrl, {});
+    assert.deepEqual(removed, ['https://example.org/*']);
+  } finally { chromeMock.permissions.remove = before; }
+});
+
 // ---------- Runner ----------
 
 (async () => {
+  const deadline = setTimeout(() => { console.error('Test runner stalled'); process.exit(1); }, 60000);
   BG = loadBackground();
   let pass = 0, fail = 0;
   for (const { name, fn } of tests) {
@@ -516,5 +696,6 @@ test('isAlienGame: не-fix ветка тоже не режет релиз с «
     }
   }
   console.log(`\n${pass} passed, ${fail} failed`);
+  clearTimeout(deadline);
   process.exit(fail ? 1 : 0);
 })();

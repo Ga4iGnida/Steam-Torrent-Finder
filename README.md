@@ -106,6 +106,10 @@ Works with Chromium-based desktop browsers that support Manifest V3. The project
 
 The extension has no account system, backend or analytics.
 
+- Search runs independently per panel. Closing a panel cancels its requests and retries. Unrecognized pages and access errors are shown separately from empty results.
+- Chrome stores language, folders and tracker settings (including URL templates) in `chrome.storage.sync`. They may sync between signed-in browsers. Avoid including secrets in URLs. The extension does not save search history or results.
+- Built-in requests use named HTTPS hosts. The Steam content script runs on game pages. Test and Add ask for the specific custom site. If an updated or synced tracker lacks permission, click **Allow access** next to it. Removing the last tracker using an optional host releases its grant.
+
 - Third-party titles, URLs and magnets are validated before they are shown.
 - Custom tracker links are restricted to the same origin as the tracker.
 - Cookies are only used for the built-in sources that need a logged-in session. Custom trackers never get them.
@@ -124,13 +128,17 @@ The extension has no account system, backend or analytics.
 
 ## Testing
 
-There is no build step and no package manager required.
+[Extension CI](.github/workflows/ci.yml) runs the Node suite and a Chromium extension check against fixtures. No live trackers are required. The Node suite has no package dependencies.
 
 ```bash
 node tests/run.js
 ```
 
 [Back to contents](#contents)
+
+## License
+
+[MIT](LICENSE) © 2026 Ga4iGnida
 
 ## Links
 

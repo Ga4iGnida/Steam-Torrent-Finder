@@ -66,7 +66,46 @@
   // Глубокие копии — каждый контекст получает свою, чтобы не мутировать общие
   const clone = (v) => JSON.parse(JSON.stringify(v));
 
+  // Chrome host patterns cover all ports. Keep the actual URL origin
+  // (including port) for validating links and substitutions separately.
+  function trackerPattern(template) {
+    if (typeof template !== 'string' || !/^https?:\/\/[^/?#\\\s]+[/?]/i.test(template)) return null;
+    if (!template.split('#')[0].includes('{q}') || /[\x00-\x20\\]/.test(template)) return null;
+    try {
+      const url = new URL(template);
+      if (url.username || url.password || /[*{}]/.test(url.hostname)) return null;
+      return url.protocol + '//' + url.hostname + '/*';
+    } catch { return null; }
+  }
+
   const api = {
+    trackerPattern,
+    async releaseUnusedAccess(url, trackers) {
+      const pattern = trackerPattern(url);
+      if (!pattern || chrome.runtime.getManifest().host_permissions.includes(pattern)) return;
+      if (Object.values(trackers).some(c => c.custom && trackerPattern(c.searchUrl) === pattern)) return;
+      await chrome.permissions.remove({ origins: [pattern] }).catch(() => false);
+    },
+    issueText(status, lang) {
+      const messages = lang === 'en' ? {
+        permission: 'Allow access in extension settings',
+        invalid: 'Invalid search URL template',
+        unknown: 'Page format not recognized',
+        blocked: 'Site restricted access',
+        auth_required: 'Sign-in required',
+        timeout: 'Request timed out',
+        error: 'Source unavailable'
+      } : {
+        permission: 'Разрешите доступ в настройках расширения',
+        invalid: 'Неверный шаблон поиска',
+        unknown: 'Не удалось распознать страницу',
+        blocked: 'Сайт ограничил доступ',
+        auth_required: 'Требуется вход',
+        timeout: 'Время ожидания истекло',
+        error: 'Источник недоступен'
+      };
+      return messages[status] || messages.error;
+    },
     BUILTIN_META,
     DEFAULT_GROUPS,
     DEFAULT_TRACKERS_DEFAULTS,

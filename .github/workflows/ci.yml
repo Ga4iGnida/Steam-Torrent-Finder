@@ -1,0 +1,39 @@
+name: Extension CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, codex/v1.1.0]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: extension-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check extension scripts
+        run: |
+          for file in common.js background.js content.js popup.js tests/*.js; do
+            node --check "$file"
+          done
+      - name: Parser, permissions and search lifecycle tests
+        run: node tests/run.js
+      - name: Install isolated Chromium tooling
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-audit --no-fund playwright@1.58.2
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install chromium --no-shell
+      - name: Exercise unpacked extension in Chromium
+        run: NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/browser.js

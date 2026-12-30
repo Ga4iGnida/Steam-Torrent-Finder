@@ -29,7 +29,7 @@
   // Абсолютный потолок всего поиска (MJ-02): активность сбрасывает
   // бездействие-watchdog, но не этот таймер.
   const MAX_TOTAL_TIMEOUT = 120000;
-  // Пауза бездействия: ни 'started', ни 'trackerResult' за это время — timeout
+  // Пауза бездействия: нет сообщений от фонового поиска за это время — timeout
   const WATCHDOG_IDLE = 40000;
 
   // ==== Локализация (язык переключается в попапе) ====
@@ -55,8 +55,6 @@
       nothingFoundHint: 'Проверьте интернет / VPN. Включите больше трекеров в настройках расширения (иконка панели Chrome).',
       noTrackersOnTab: 'На этой вкладке нет трекеров.',
       tabBreakdown: 'Трекеры по вкладкам: ',
-      whoFailed: 'Не ответили:',
-      notResponding: (err) => `не отвечает (${err})`,
       attemptNote: (n) => `попытка ${n}`,
       noResults: 'ничего не найдено',
       variants: (n) => plural(n, ['разновидность', 'разновидности', 'разновидностей']),
@@ -89,8 +87,6 @@
       nothingFoundHint: 'Check internet / VPN. Enable more trackers in the extension settings (Chrome toolbar icon).',
       noTrackersOnTab: 'No trackers on this tab.',
       tabBreakdown: 'Trackers per tab: ',
-      whoFailed: 'Did not respond:',
-      notResponding: (err) => `not responding (${err})`,
       attemptNote: (n) => `attempt ${n}`,
       noResults: 'nothing found',
       variants: (n) => n === 1 ? 'variant' : 'variants',
@@ -309,6 +305,8 @@
         stallTimer = null;
         resetIdleWatchdog(epoch, onIdleTimeout);
         renderStatus(gameName, state);
+      } else if (msg.type === 'progress') {
+        resetIdleWatchdog(epoch, onIdleTimeout);
       } else if (msg.type === 'trackerResult') {
         state.set(msg.tracker, msg);
         trackerAttempts.set(msg.tracker, msg.attempt || 0);
@@ -354,7 +352,7 @@
   function ensureTrackerBlock(tracker) {
     const groupsEl = document.getElementById('stf-groups');
     if (!groupsEl) return null;
-    let block = groupsEl.querySelector(`[data-tracker="${escapeHtml(tracker)}"]`);
+    let block = groupsEl.querySelector(`[data-tracker="${CSS.escape(tracker)}"]`);
     if (!block) {
       block = document.createElement('div');
       block.dataset.tracker = tracker;
@@ -408,14 +406,9 @@
       const breakdown = tabsList.map(x => `${x.label}: ${counts[x.id] || 0}`).join(' · ');
       return `<div class="stf-empty">${t('noTrackersOnTab')}<small>${t('tabBreakdown')} ${escapeHtml(breakdown)}</small></div>`;
     }
-    if (list.every(([, g]) => g.results.length === 0)) {
-      const errs = list.filter(([, g]) => g.error).map(([, g]) => (trackerMeta[g.tracker] || TRACKER_COLORS[g.tracker] || { name: g.tracker }).name);
-      return `
-        <div class="stf-empty">
-          ${t('nothingFound')}
-          <small>${t('nothingFoundHint')}</small>
-          ${errs.length ? `<div class="stf-empty-note">${t('whoFailed')} ${errs.join(', ')}.</div>` : ''}
-        </div>`;
+    // Keep individual diagnostics visible even when all sources failed.
+    if (list.every(([, g]) => !g.error && g.results.length === 0)) {
+      return `<div class="stf-empty">${t('nothingFound')}<small>${t('nothingFoundHint')}</small></div>`;
     }
     return '';
   }
@@ -454,13 +447,14 @@
     const conf = trackerMeta[tracker] || TRACKER_COLORS[tracker] || { name: tracker, color: '#888' };
 
     if (error && (!results || results.length === 0)) {
+      const reason = escapeHtml(STF_COMMON.issueText(error, uiLang));
       const attempts = trackerAttempts.get(tracker) || 0;
       const attemptHtml = attempts > 1 ? ` · ${t('attemptNote')(attempts)}` : '';
       return `
         <div class="stf-tracker-group">
           <div class="stf-tracker-label">
             <span class="stf-badge" style="--tc:${escapeHtml(conf.color)}">${escapeHtml(conf.name)}</span>
-            <span class="stf-count stf-count-err" title="${escapeHtml(error)}">⚠️ ${t('notResponding')(escapeHtml(error))}${escapeHtml(attemptHtml)}</span>
+            <span class="stf-count stf-count-err" title="${reason}">⚠️ ${reason}${escapeHtml(attemptHtml)}</span>
           </div>
         </div>`;
     }
@@ -558,7 +552,7 @@
     return `
       <tr>
         <td class="stf-name">${escapeHtml(r.title)}${isFix ? '' : (r.detailUrl ? `<br><a class="stf-detail-link" href="${detailHref}" target="_blank" rel="noopener">${t('details')}</a>` : '')}</td>
-        <td class="stf-seeds ${seederClass}">${emDash ? '—' : r.seeders + `<span class="stf-leech">/${r.leechers || 0}</span>`}</td>
+        <td class="stf-seeds ${seederClass}">${emDash ? '—' : Number(r.seeders) + `<span class="stf-leech">/${Number(r.leechers) || 0}</span>`}</td>
         <td class="stf-size">${escapeHtml(r.sizeRaw)}</td>
         <td class="stf-date">${escapeHtml(r.dateRaw)}</td>
         <td class="stf-action">${actionHtml}</td>
@@ -761,7 +755,7 @@
         const g = conf && conf.group;
         const fallback = defaultTrackersUi[key] ? defaultTrackersUi[key].group : 'regular';
         map[key] = (g && groupIds.has(g)) ? g : fallback;
-        if (conf && conf.custom) meta[key] = { name: conf.name || key, color: conf.color || '#888' };
+        if (conf && conf.custom) meta[key] = { name: conf.name || key, color: /^#[a-f0-9]{6}$/i.test(conf.color) ? conf.color : '#888' };
       }
       tabsList = groups.map(g => ({ id: g.id, label: folderDisplayTitle(g) }));
       keyTab = map;

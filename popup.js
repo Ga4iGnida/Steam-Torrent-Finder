@@ -19,8 +19,10 @@ const I18N = {
     testBtn: 'Проверить',
     testingBtn: 'Проверяем…',
     testOk: (n) => `OK: найдено ${n}`,
-    testEmpty: 'Шаблон работает, но результатов нет',
-    testFail: (e) => `Не работает: ${e}`,
+    testEmpty: 'Страница доступна. Подходящих результатов нет.',
+    testQuery: 'Запрос для проверки (по умолчанию test)',
+    grant: 'Дать доступ',
+    denied: 'Доступ к сайту не предоставлен.',
     folderDup: 'Папка с таким названием уже есть.',
     delFolderTitle: 'Удалить папку (трекеры переедут в последнюю)',
     delTrackerTitle: 'Удалить трекер',
@@ -55,8 +57,10 @@ const I18N = {
     testBtn: 'Test',
     testingBtn: 'Testing…',
     testOk: (n) => `OK: ${n} results`,
-    testEmpty: 'Template works but no results',
-    testFail: (e) => `Failed: ${e}`,
+    testEmpty: 'Page accessible. No matching results.',
+    testQuery: 'Test query (default: test)',
+    grant: 'Allow access',
+    denied: 'Site access was not granted.',
     folderDup: 'A folder with this name already exists.',
     delFolderTitle: 'Delete folder (trackers move to the last one)',
     delTrackerTitle: 'Delete tracker',
@@ -113,6 +117,8 @@ function applyLang() {
   document.getElementById('ui-custom-title').textContent = t('customTitle');
   document.getElementById('newFolderName').placeholder = t('newFolderPh');
   document.getElementById('customName').placeholder = t('customNamePh');
+  document.getElementById('testQuery').placeholder = t('testQuery');
+  document.getElementById('testQuery').setAttribute('aria-label', t('testQuery'));
   document.getElementById('customUrl').placeholder = t('customUrlPh');
   document.getElementById('testCustomBtn').textContent = t('testBtn');
   // MN-02: статические надписи чекбоксов тоже локализованы
@@ -191,6 +197,38 @@ async function save() {
   setTimeout(() => hint.classList.remove('show'), 1600);
 }
 
+// Request from the click handler, before any async work, to retain user activation.
+async function requestAccess(url) {
+  const pattern = STF_COMMON.trackerPattern(url);
+  if (!pattern) { showErr(STF_COMMON.issueText('invalid', currentLang)); return false; }
+  try {
+    if (await chrome.permissions.request({ origins: [pattern] })) {
+      clearErr();
+      return true;
+    }
+  } catch { /* User or browser policy denied access. */ }
+  showErr(t('denied'));
+  return false;
+}
+
+// Existing and synced trackers retain their configuration when a grant is missing.
+async function showAccessButton(row, conf) {
+  const pattern = STF_COMMON.trackerPattern(conf.searchUrl);
+  const granted = pattern && await chrome.permissions.contains({ origins: [pattern] }).catch(() => false);
+  if (granted || !row.isConnected) return;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'btn-accent grant';
+  btn.textContent = pattern ? t('grant') : STF_COMMON.issueText('invalid', currentLang);
+  btn.disabled = !pattern;
+  btn.title = pattern || btn.textContent;
+  btn.addEventListener('click', async () => {
+    if (await requestAccess(conf.searchUrl)) render();
+    else btn.textContent = t('denied');
+  });
+  row.insertBefore(btn, row.lastChild);
+}
+
 function render() {
   const list = document.getElementById('trackerList');
   list.innerHTML = '';
@@ -238,7 +276,7 @@ function render() {
 
       const dot = document.createElement('span');
       dot.className = 'tracker-dot';
-      dot.style.background = conf.color || '#888';
+      dot.style.backgroundColor = conf.color || '#888';
 
       const name = document.createElement('span');
       name.className = 'tracker-name';
@@ -268,6 +306,7 @@ function render() {
       }
 
       body.appendChild(row);
+      if (conf.custom) showAccessButton(row, conf);
 
       cb.addEventListener('change', () => {
         state.trackers[key].enabled = cb.checked;
@@ -378,7 +417,6 @@ let testSeq = 0;
 async function testCustomTracker() {
   const name = String(document.getElementById('customName').value || '').trim();
   const rawUrl = String(document.getElementById('customUrl').value || '').trim();
-  const errEl = document.getElementById('customErr');
 
   if (!name || !rawUrl) { showErr(t('customErr1')); return; }
   if (!/^https?:\/\//i.test(rawUrl)) { showErr(t('customErr2')); return; }
@@ -394,44 +432,39 @@ async function testCustomTracker() {
   hint.className = 'test-hint';
 
   const id = 't' + (++testSeq);
-  const conf = {
-    searchUrl: url,
-    enc1251: document.getElementById('customEnc1251').checked
-  };
-
-  const reply = await new Promise(resolve => {
-    try {
-      chrome.runtime.sendMessage({ type: 'testCustom', id, conf }, res => {
-        if (chrome.runtime.lastError) return resolve(null);
-        resolve(res);
-      });
-    } catch (e) { resolve(null); }
-    // Страховка: background мог не ответить
-    setTimeout(() => resolve(undefined), 20000);
-  });
-
-  btn.disabled = false;
-  btn.textContent = t('testBtn');
-
-  if (reply === null || reply === undefined) {
-    hint.textContent = t('testFail')('timeout');
+  const conf = { searchUrl: url, enc1251: document.getElementById('customEnc1251').checked };
+  const query = document.getElementById('testQuery').value.trim();
+  const add = document.getElementById('addCustomBtn');
+  add.disabled = true;
+  let timer;
+  try {
+    if (!await requestAccess(url)) return;
+    const reply = await Promise.race([
+      chrome.runtime.sendMessage({ type: 'testCustom', id, conf, query }),
+      new Promise(resolve => { timer = setTimeout(() => resolve({ status: 'timeout' }), 20000); })
+    ]);
+    if (id !== 't' + testSeq) return;
+    if (reply?.status === 'ok') {
+      hint.textContent = t('testOk')(reply.count) + ' · ' + reply.titles.join(' | ');
+      hint.classList.add('good');
+    } else if (reply?.status === 'empty') {
+      hint.textContent = t('testEmpty');
+      hint.classList.add('warn');
+    } else {
+      hint.textContent = STF_COMMON.issueText(reply?.status, currentLang);
+      hint.classList.add(reply?.status === 'unknown' ? 'warn' : 'bad');
+    }
+  } catch {
+    hint.textContent = STF_COMMON.issueText('error', currentLang);
     hint.classList.add('bad');
-    return;
+  } finally {
+    clearTimeout(timer);
+    btn.disabled = add.disabled = false;
+    btn.textContent = t('testBtn');
   }
-  if (reply.ok && reply.count > 0) {
-    hint.textContent = t('testOk')(reply.count) + ' · ' + reply.titles.join(' | ');
-    hint.classList.add('good');
-  } else if (reply.ok) {
-    hint.textContent = t('testEmpty');
-    hint.classList.add('good');
-  } else {
-    hint.textContent = t('testFail')(reply.error || '?');
-    hint.classList.add('bad');
-  }
-  void errEl;
 }
 
-function addCustom() {
+async function addCustom() {
   const nameEl = document.getElementById('customName');
   const urlEl = document.getElementById('customUrl');
   const enc = document.getElementById('customEnc1251').checked;
@@ -449,6 +482,7 @@ function addCustom() {
   const same = Object.values(state.trackers).some(c => (c.name || '').toLowerCase() === name.toLowerCase());
   if (same) { showErr(t('customErr3')); return; }
 
+  if (!await requestAccess(url)) return;
   const key = 'custom' + Date.now().toString(36);
   const color = CUSTOM_COLORS[Object.keys(state.trackers).length % CUSTOM_COLORS.length];
 
@@ -459,6 +493,7 @@ function addCustom() {
 
   nameEl.value = '';
   urlEl.value = '';
+  resetTest();
   save();
   render();
 }
@@ -494,7 +529,17 @@ function refreshCustomFolderSelect() {
   if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
 }
 
+function resetTest() {
+  testSeq++;
+  const hint = document.getElementById('testCustomHint');
+  hint.textContent = '';
+  hint.className = 'test-hint';
+}
+
 function bind() {
+  for (const id of ['customUrl', 'customEnc1251', 'testQuery']) {
+    document.getElementById(id).addEventListener('input', resetTest);
+  }
   document.getElementById('lang-ru').addEventListener('click', () => setLang('ru'));
   document.getElementById('lang-en').addEventListener('click', () => setLang('en'));
 
@@ -510,8 +555,10 @@ function bind() {
   document.getElementById('trackerList').addEventListener('click', async ev => {
     const del = ev.target.closest('.row-del');
     if (del) {
+      const url = state.trackers[del.dataset.del].searchUrl;
       delete state.trackers[del.dataset.del];
       await save();
+      await STF_COMMON.releaseUnusedAccess(url, state.trackers);
       render();
       return;
     }
